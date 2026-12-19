@@ -1,0 +1,11 @@
+inputs:
+  re:
+    max:  # maximum Reynolds number in the training set
+    min:  # minimum Reynolds number in the training set
+labels:
+  u:
+    max:  # maximum u-value in the training set
+    min:  # minimum u-value in the training set
+  v:
+    max:  # maximum v-value in the training set
+    min:  # minimum v-value in the training set
