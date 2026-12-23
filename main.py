@@ -171,6 +171,68 @@ def split_data(
     return tuple(splits)
 
 
+def validate_model(model, validation_data):
+    inputs, targets = validation_data
+    model.eval()
+
+    losses = []
+
+    with torch.no_grad():
+        for input_tensor, target in zip(inputs, targets):
+            prediction = model(input_tensor)
+            loss = torch.nn.functional.mse_loss(prediction, target)
+            losses.append(loss.item())
+
+    mean_loss = sum(losses) / len(losses)
+    print(f"Validation loss: {mean_loss:.6f}")
+
+def test_model(model, test_data):
+    inputs, targets = test_data
+    if len(inputs) != len(targets):
+        raise ValueError("inputs and targets must contain the same number of samples")
+    if not inputs:
+        raise ValueError("test data must contain at least one sample")
+
+    model.eval()
+    predictions = []
+
+    with torch.inference_mode():
+        for input_tensor in inputs:
+            predictions.append(model(input_tensor))
+
+    prediction = torch.cat(predictions, dim=0)
+    target = torch.cat(targets, dim=0).to(prediction.device)
+
+    mse = torch.nn.functional.mse_loss(prediction, target)
+    mae = torch.nn.functional.l1_loss(prediction, target)
+
+    error = prediction - target
+    rmse_per_sample = error.square().mean(dim=(-2, -1)).sqrt()
+    mae_per_sample = error.abs().mean(dim=(-2, -1))
+    relative_l2_per_sample = (
+        torch.linalg.vector_norm(error, dim=(-2, -1))
+        / torch.linalg.vector_norm(target, dim=(-2, -1)).clamp_min(
+            torch.finfo(target.dtype).eps
+        )
+    )
+
+    print(f"Test MSE: {mse.item():.6f}")
+    print(f"Test MAE: {mae.item():.6f}")
+    print("\nFehlerkennzahlen pro Test-Sample:")
+    print("Sample | u RMSE   u MAE    u rel. L2 | v RMSE   v MAE    v rel. L2")
+    for sample, (u_rmse, v_rmse) in enumerate(rmse_per_sample):
+        u_mae, v_mae = mae_per_sample[sample]
+        u_relative_l2, v_relative_l2 = relative_l2_per_sample[sample]
+        print(
+            f"{sample + 1:6d} | "
+            f"{u_rmse.item():.6f} {u_mae.item():.6f} {u_relative_l2.item():.2%} | "
+            f"{v_rmse.item():.6f} {v_mae.item():.6f} {v_relative_l2.item():.2%}"
+        )
+
+def safe_model(model):
+    torch.save(model.state_dict(), "model.pt")
+
+
 if __name__ == "__main__":
     inputs = get_inputs()
     targets = get_outputs()
@@ -180,8 +242,8 @@ if __name__ == "__main__":
 
     trained_model = train_sim(train)
 
-    exit()
-
     validate_model(trained_model, validate)
 
     test_model(trained_model, test)
+
+    safe_model(trained_model)
