@@ -1,23 +1,68 @@
+from io import BytesIO
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
+import sys
+import time
 import pyvista as pv
 import numpy as np
 import torch
 from neuralop.models import FNO
-import matplotlib.pyplot as plt
 
 
 GRID_SIZE = 21
-LEARNING_RATE = 1e-3
 RE_MIN = 500
 RE_MAX = 1500
 REYNOLDS_NUMBERS = tuple(range(RE_MIN, RE_MAX + 1, 10))
+MAX_MODEL_SIZE_BYTES = 5 * 1024 * 1024
 
 
-def init_my_model() -> FNO:
-    return FNO(n_modes=(12, 12), in_channels=3, out_channels=2, hidden_channels=32, n_layers=4)
+@dataclass(frozen=True)
+class Hyperparameters:
+    n_modes: tuple[int, int]
+    hidden_channels: int
+    n_layers: int
+    learning_rate: float
+    batch_size: int
+    epochs: int
+    optimizer: str
+    loss_function: str
 
 
-def train_sim(data: tuple[list[torch.Tensor], list[torch.Tensor]]) -> FNO:
+@dataclass(frozen=True)
+class ModelSize:
+    n_modes: tuple[int, int]
+    hidden_channels: int
+    n_layers: int
+
+
+HYPERPARAMETER_GRID = {
+    "model_size": [
+        ModelSize(n_modes=(8, 8), hidden_channels=16, n_layers=2),
+        ModelSize(n_modes=(12, 12), hidden_channels=32, n_layers=4),
+        ModelSize(n_modes=(16, 16), hidden_channels=32, n_layers=4),
+    ],
+    "learning_rate": [1e-3, 5e-4, 1e-4],
+    "batch_size": [4, 8, 16],
+    "epochs": [100, 250, 500],
+    "optimizer": ["Adam", "AdamW", "SGD"],
+    "loss_function": ["MSE", "MAE", "SmoothL1"],
+}
+
+def init_my_model(hyperparameters: Hyperparameters) -> FNO:
+    return FNO(
+        n_modes=hyperparameters.n_modes,
+        in_channels=3,
+        out_channels=2,
+        hidden_channels=hyperparameters.hidden_channels,
+        n_layers=hyperparameters.n_layers,
+    )
+
+
+def train_sim(
+    data: tuple[list[torch.Tensor], list[torch.Tensor]],
+    hyperparameters: Hyperparameters,
+) -> FNO:
     inputs, targets = data
     if len(inputs) != len(targets):
         raise ValueError("inputs and targets must contain the same number of samples")
@@ -26,27 +71,47 @@ def train_sim(data: tuple[list[torch.Tensor], list[torch.Tensor]]) -> FNO:
 
     torch.manual_seed(0)
     device = torch.device("cpu")
+    model = init_my_model(hyperparameters).to(device)
 
-    model = init_my_model().to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    total_steps = len(inputs)
+    optimizers = {
+        "Adam": torch.optim.Adam,
+        "AdamW": torch.optim.AdamW,
+        "SGD": torch.optim.SGD,
+    }
+    if hyperparameters.optimizer not in optimizers:
+        raise ValueError(f"Unsupported optimizer: {hyperparameters.optimizer}")
+    optimizer = optimizers[hyperparameters.optimizer](
+        model.parameters(), lr=hyperparameters.learning_rate
+    )
 
-    for step, (input_tensor, target) in enumerate(zip(inputs, targets), start=1):
-        prediction = model(input_tensor.to(device))
-        loss = torch.nn.functional.mse_loss(prediction, target.to(device))
+    loss_functions = {
+        "MSE": torch.nn.functional.mse_loss,
+        "MAE": torch.nn.functional.l1_loss,
+        "SmoothL1": torch.nn.functional.smooth_l1_loss,
+    }
+    if hyperparameters.loss_function not in loss_functions:
+        raise ValueError(f"Unsupported loss function: {hyperparameters.loss_function}")
+    loss_function = loss_functions[hyperparameters.loss_function]
 
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
+    input_batch = torch.cat(inputs).to(device)
+    target_batch = torch.cat(targets).to(device)
+    model.train()
+    for _ in range(hyperparameters.epochs):
+        shuffled_indices = torch.randperm(len(input_batch))
+        for indices in shuffled_indices.split(hyperparameters.batch_size):
+            prediction = model(input_batch[indices])
+            loss = loss_function(prediction, target_batch[indices])
 
-        if step == 1 or step % 10 == 0 or step == total_steps:
-            print(f"Step {step}/{total_steps}, loss: {loss.item():.6f}")
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
 
     return model
 
+
 def get_inputs():
     inputs = []
-    input_np = np.zeros((3, 21, 21))
+    input_np = np.zeros((3, GRID_SIZE, GRID_SIZE))
     input_np[0, -1, 1:-1] = 1
     for Re in REYNOLDS_NUMBERS:
         input_np[2, :, :] = Re
@@ -58,8 +123,13 @@ def get_inputs():
 def get_outputs():
     outputs = []
     for Re in REYNOLDS_NUMBERS:
-        data = pv.read(f"./generated_data/physical_size_1/output_Re_{Re}.vti")
-        velocity = data.point_data["velocity"].reshape(21, 21, 3)
+        path = (
+            Path(__file__).with_name("generated_data")
+            / "physical_size_1"
+            / f"output_Re_{Re}.vti"
+        )
+        data = pv.read(path)
+        velocity = data.point_data["velocity"].reshape(GRID_SIZE, GRID_SIZE, 3)
         u = velocity[:, :, 0]
         v = velocity[:, :, 1]
         output = np.array((u, v))
@@ -68,16 +138,16 @@ def get_outputs():
 
     return outputs
 
-def normalize(inputs: list[torch.Tensor], targets: list[torch.Tensor]):
-    min_Re = REYNOLDS_NUMBERS[0]
-    max_Re = REYNOLDS_NUMBERS[-1]
-
-    target_batch = torch.cat(targets, dim=0)
+def normalize_splits(splits):
+    _, train_targets = splits[0]
+    target_batch = torch.cat(train_targets, dim=0)
     min_u = target_batch[:, 0].min()
     max_u = target_batch[:, 0].max()
     min_v = target_batch[:, 1].min()
     max_v = target_batch[:, 1].max()
 
+    min_Re = RE_MIN
+    max_Re = RE_MAX
     min_max = {
         "inputs": {
             "re": {
@@ -113,26 +183,30 @@ def normalize(inputs: list[torch.Tensor], targets: list[torch.Tensor]):
         encoding="utf-8",
     )
 
-    normalized_inputs = []
-    for input_tensor in inputs:
-        normalized_input = input_tensor.clone()
-        normalized_input[:, 2, :, :] = (
-            normalized_input[:, 2, :, :] - min_Re
-        ) / (max_Re - min_Re)
-        normalized_inputs.append(normalized_input)
+    normalized_splits = []
+    for inputs, targets in splits:
+        normalized_inputs = []
+        for input_tensor in inputs:
+            normalized_input = input_tensor.clone()
+            normalized_input[:, 2, :, :] = (
+                normalized_input[:, 2, :, :] - min_Re
+            ) / (max_Re - min_Re)
+            normalized_inputs.append(normalized_input)
 
-    normalized_targets = []
-    for target in targets:
-        normalized_target = target.clone()
-        normalized_target[:, 0, :, :] = (
-            normalized_target[:, 0, :, :] - min_u
-        ) / (max_u - min_u)
-        normalized_target[:, 1, :, :] = (
-            normalized_target[:, 1, :, :] - min_v
-        ) / (max_v - min_v)
-        normalized_targets.append(normalized_target)
+        normalized_targets = []
+        for target in targets:
+            normalized_target = target.clone()
+            normalized_target[:, 0, :, :] = (
+                normalized_target[:, 0, :, :] - min_u
+            ) / (max_u - min_u)
+            normalized_target[:, 1, :, :] = (
+                normalized_target[:, 1, :, :] - min_v
+            ) / (max_v - min_v)
+            normalized_targets.append(normalized_target)
 
-    return normalized_inputs, normalized_targets
+        normalized_splits.append((normalized_inputs, normalized_targets))
+
+    return tuple(normalized_splits)
 
 
 def split_data(
@@ -171,20 +245,126 @@ def split_data(
     return tuple(splits)
 
 
-def validate_model(model, validation_data):
-    inputs, targets = validation_data
+def evaluate_mse(
+    model: FNO,
+    data: tuple[list[torch.Tensor], list[torch.Tensor]],
+    batch_size: int,
+) -> float:
+    inputs, targets = data
+    if len(inputs) != len(targets):
+        raise ValueError("inputs and targets must contain the same number of samples")
+    if not inputs:
+        raise ValueError("evaluation data must contain at least one sample")
+
+    input_batch = torch.cat(inputs)
+    target_batch = torch.cat(targets)
     model.eval()
+    squared_error = 0.0
+    with torch.inference_mode():
+        for start in range(0, len(input_batch), batch_size):
+            end = start + batch_size
+            prediction = model(input_batch[start:end])
+            batch_loss = torch.nn.functional.mse_loss(
+                prediction, target_batch[start:end]
+            )
+            squared_error += batch_loss.item() * len(prediction)
+    return squared_error / len(input_batch)
 
-    losses = []
 
-    with torch.no_grad():
-        for input_tensor, target in zip(inputs, targets):
-            prediction = model(input_tensor)
-            loss = torch.nn.functional.mse_loss(prediction, target)
-            losses.append(loss.item())
+def brute_force_search(
+    train_data: tuple[list[torch.Tensor], list[torch.Tensor]],
+    validation_data: tuple[list[torch.Tensor], list[torch.Tensor]],
+) -> tuple[FNO, Hyperparameters, dict[str, float]]:
+    grid_values = tuple(HYPERPARAMETER_GRID.values())
+    if any(not values for values in grid_values):
+        raise ValueError("every hyperparameter must have at least one candidate")
 
-    mean_loss = sum(losses) / len(losses)
-    print(f"Validation loss: {mean_loss:.6f}")
+    best_model = None
+    best_hyperparameters = None
+    best_losses = None
+    configurations = product(*grid_values)
+    total_configurations = int(np.prod([len(values) for values in grid_values]))
+    search_started = time.perf_counter()
+    print_search_progress(0, total_configurations, search_started)
+
+    for index, values in enumerate(configurations, start=1):
+        model_size, learning_rate, batch_size, epochs, optimizer, loss_function = (
+            values
+        )
+        hyperparameters = Hyperparameters(
+            n_modes=model_size.n_modes,
+            hidden_channels=model_size.hidden_channels,
+            n_layers=model_size.n_layers,
+            learning_rate=learning_rate,
+            batch_size=batch_size,
+            epochs=epochs,
+            optimizer=optimizer,
+            loss_function=loss_function,
+        )
+        print(f"\nSetup {index}/{total_configurations}: {hyperparameters}")
+        model = train_sim(train_data, hyperparameters)
+        losses = {
+            "train_mse": evaluate_mse(
+                model, train_data, hyperparameters.batch_size
+            ),
+            "validation_mse": evaluate_mse(
+                model, validation_data, hyperparameters.batch_size
+            ),
+        }
+        print(
+            f"Train MSE: {losses['train_mse']:.6f}, "
+            f"Validation MSE: {losses['validation_mse']:.6f}"
+        )
+
+        if best_losses is None or (
+            losses["validation_mse"],
+            losses["train_mse"],
+        ) < (
+            best_losses["validation_mse"],
+            best_losses["train_mse"],
+        ):
+            best_model = model
+            best_hyperparameters = hyperparameters
+            best_losses = losses
+
+        print_search_progress(index, total_configurations, search_started)
+
+    if best_model is None or best_hyperparameters is None or best_losses is None:
+        raise RuntimeError("Hyperparameter search produced no result")
+
+    print(f"\nBest setup: {best_hyperparameters}")
+    print(
+        f"Best train MSE: {best_losses['train_mse']:.6f}, "
+        f"best validation MSE: {best_losses['validation_mse']:.6f}"
+    )
+    return best_model, best_hyperparameters, best_losses
+
+
+def format_duration(seconds: float) -> str:
+    total_seconds = max(0, int(seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes:02}m {seconds:02}s"
+    return f"{minutes}m {seconds:02}s"
+
+
+def print_search_progress(
+    completed: int, total: int, started_at: float
+) -> None:
+    elapsed = time.perf_counter() - started_at
+    eta = elapsed / completed * (total - completed) if completed else None
+    width = 30
+    filled = int(width * completed / total)
+    bar = "#" * filled + "-" * (width - filled)
+    eta_text = format_duration(eta) if eta is not None else "wird ermittelt"
+    progress = (
+        f"Suche [{bar}] {completed}/{total} "
+        f"| vergangen {format_duration(elapsed)} | Restzeit {eta_text}"
+    )
+    line_ending = "\n" if completed == total or not sys.stdout.isatty() else "\r"
+    print(progress, end=line_ending, flush=True)
+
 
 def test_model(model, test_data):
     inputs, targets = test_data
@@ -229,21 +409,25 @@ def test_model(model, test_data):
             f"{v_rmse.item():.6f} {v_mae.item():.6f} {v_relative_l2.item():.2%}"
         )
 
+
 def safe_model(model):
-    torch.save(model.state_dict(), "model.pt")
+    buffer = BytesIO()
+    torch.save(model.state_dict(), buffer)
+    model_bytes = buffer.getvalue()
+    if len(model_bytes) >= MAX_MODEL_SIZE_BYTES:
+        raise ValueError(
+            f"Model checkpoint is {len(model_bytes) / (1024 * 1024):.2f} MiB; "
+            "the maximum allowed size is below 5 MiB"
+        )
+    Path(__file__).with_name("model.pt").write_bytes(model_bytes)
 
 
 if __name__ == "__main__":
     inputs = get_inputs()
     targets = get_outputs()
-    normalized_inputs, normalized_targets = normalize(inputs, targets)
+    train, validate, test = split_data(inputs, targets)
+    train, validate, test = normalize_splits((train, validate, test))
 
-    train, validate, test = split_data(normalized_inputs, normalized_targets)
-
-    trained_model = train_sim(train)
-
-    validate_model(trained_model, validate)
-
+    trained_model, _, _ = brute_force_search(train, validate)
     test_model(trained_model, test)
-
     safe_model(trained_model)
